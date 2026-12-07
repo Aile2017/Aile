@@ -483,6 +483,9 @@ HRESULT SevenZip::Extract(const wchar_t* archivePath,
     } else {
         hr = archive->Extract(indices.data(), (UInt32)indices.size(), 0, cb);
     }
+    // Entries skipped because their file could not be created must still surface as
+    // an error; otherwise a partial extraction looks like success.
+    if (SUCCEEDED(hr) && cb->Failures() > 0) hr = cb->FirstError();
 
     cb->Release();
     archive->Release();

@@ -21,6 +21,13 @@
 // Returns empty string on failure. Used by CExtractCallback's Zip Slip guard.
 std::wstring CanonicalizePath(const std::wstring& p);
 
+// Map a '\'-separated archive entry path to one Windows can create: characters invalid
+// in Win32 names (: * ? " < > | and control chars) become '_', trailing dots/spaces
+// become '_', and reserved device names (CON, NUL, COM1, ...) get a '_' prefix.
+// Tar/POSIX archives legitimately carry such names (e.g. "backup@19:43:35~"); without
+// this, CreateFileW fails or ':' is parsed as an NTFS alternate-data-stream separator.
+std::wstring MakeWindowsSafeRelPath(const std::wstring& itemPath);
+
 // ============================================================
 // SrcEntry — file/dir entry for compression
 // ============================================================
@@ -268,6 +275,7 @@ public:
 
         // Normalize separators
         for (auto& c : itemPath) if (c == L'/') c = L'\\';
+        itemPath = MakeWindowsSafeRelPath(itemPath);
 
         // Check if directory
         PropVariantInit(&prop);
@@ -299,8 +307,15 @@ public:
 
         COutFileStream* fileOut = new COutFileStream();
         if (!fileOut->Create(fullPath.c_str())) {
+            DWORD err = GetLastError();
             fileOut->Release();
-            return S_FALSE;  // skip rather than fail the whole extraction
+            // Skip just this entry: S_OK with a null stream. Any non-S_OK value (even
+            // S_FALSE) makes the 7z handlers' RINOK abort the whole extraction, silently
+            // dropping every later entry. Record the failure so Extract() can report it.
+            ++m_failures;
+            if (m_firstError == S_OK) m_firstError = HRESULT_FROM_WIN32(err ? err : ERROR_CANNOT_MAKE);
+            m_currentIsDir = true;   // no stream work in SetOperationResult
+            return S_OK;
         }
         *outStream = fileOut;
         m_currentOut = fileOut;
@@ -332,6 +347,10 @@ public:
         return *pw ? S_OK : E_OUTOFMEMORY;
     }
 
+    // Entries whose output file could not be created (skipped, extraction continued).
+    int     Failures()   const { return m_failures; }
+    HRESULT FirstError() const { return m_firstError; }
+
 private:
     // Resolve an archive entry path against the destination and verify it stays within it.
     // Returns false (escape detected → caller must skip) for Zip Slip / absolute-path entries.
@@ -361,6 +380,8 @@ private:
     int                   m_currentItemIndex = -1;
     bool                  m_currentIsDir     = false;
     COutFileStream*       m_currentOut       = nullptr;
+    int                   m_failures         = 0;
+    HRESULT               m_firstError       = S_OK;
     LONG                  m_refCount         = 1;
 };
 

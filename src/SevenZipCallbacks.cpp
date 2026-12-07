@@ -16,6 +16,49 @@ std::wstring CanonicalizePath(const std::wstring& p) {
     return out;
 }
 
+// Windows reserved device names: a file named "CON" or "nul.txt" cannot be created as a
+// regular file, so such components are prefixed with '_' (as 7-Zip does).
+static bool IsReservedDeviceName(const std::wstring& comp) {
+    std::wstring stem = comp.substr(0, comp.find(L'.'));
+    while (!stem.empty() && stem.back() == L' ') stem.pop_back();
+    static const wchar_t* const kNames[] = { L"CON", L"PRN", L"AUX", L"NUL" };
+    for (auto n : kNames)
+        if (_wcsicmp(stem.c_str(), n) == 0) return true;
+    if (stem.size() == 4 &&
+        (_wcsnicmp(stem.c_str(), L"COM", 3) == 0 || _wcsnicmp(stem.c_str(), L"LPT", 3) == 0) &&
+        stem[3] >= L'1' && stem[3] <= L'9')
+        return true;
+    return false;
+}
+
+std::wstring MakeWindowsSafeRelPath(const std::wstring& itemPath) {
+    std::wstring out;
+    out.reserve(itemPath.size());
+    size_t pos = 0;
+    for (;;) {
+        size_t sep = itemPath.find(L'\\', pos);
+        std::wstring comp = itemPath.substr(pos, sep == std::wstring::npos ? std::wstring::npos
+                                                                           : sep - pos);
+        // "." / ".." are left intact so the Zip Slip guard still sees (and rejects) them.
+        if (comp != L"." && comp != L"..") {
+            for (auto& c : comp) {
+                if (c < 0x20 || c == L'<' || c == L'>' || c == L':' || c == L'"' ||
+                    c == L'|' || c == L'?' || c == L'*' || c == L'/')
+                    c = L'_';
+            }
+            // Win32 silently strips trailing dots/spaces, which would collide names.
+            for (size_t i = comp.size(); i > 0 && (comp[i - 1] == L'.' || comp[i - 1] == L' '); --i)
+                comp[i - 1] = L'_';
+            if (IsReservedDeviceName(comp)) comp.insert(0, 1, L'_');
+        }
+        out += comp;
+        if (sep == std::wstring::npos) break;
+        out += L'\\';
+        pos = sep + 1;
+    }
+    return out;
+}
+
 void EnumeratePaths(const std::vector<std::wstring>& srcPaths,
                     std::vector<SrcEntry>& entries) {
     for (const auto& src : srcPaths) {
