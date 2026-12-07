@@ -61,6 +61,26 @@ also on `FAILED(hr)`.
 
 Writing 7z archives requires **seekable** `IOutStream` to rewrite headers later. Implementing `ISequentialOutStream` alone produces empty archives. Must also implement `IOutStream::Seek` and `SetSize`. After `SetSize` is called, restore file pointer to original position (otherwise subsequent Writes corrupt data).
 
+## Extract Callback Return Values Abort Everything (2026-12)
+
+In `IArchiveExtractCallback` methods (`GetStream`, `SetOperationResult`, …), **any return value
+other than `S_OK` — including `S_FALSE` — aborts the whole `IInArchive::Extract` call**: the 7z
+handlers wrap each callback in `RINOK`, which bails on `!= S_OK`, not on `FAILED()`. Because
+`S_FALSE` still passes `SUCCEEDED()`, the operation then *looks* successful while every later
+entry is silently dropped.
+
+To skip one entry, return `S_OK` with `*outStream = nullptr`, count the failure in the callback,
+and turn it into an error after `Extract` returns (`CExtractCallback::Failures()` /
+`FirstError()`, checked in `SevenZip::Extract`).
+
+Trigger seen in practice: a tar created on Linux with entries like
+`dwh_common.conf.202441.2025-02-03@19:43:35~`. `:` is invalid in Win32 names (NTFS parses it as an
+alternate-data-stream separator), so `CreateFileW` failed and extraction stopped at that entry.
+Entry paths are therefore sanitized like 7-Zip does (`MakeWindowsSafeRelPath`): `: * ? " < > |`
+and control chars → `_`, trailing dots/spaces → `_`, reserved device names (`CON`, `NUL`,
+`COM1`…) get a `_` prefix. `.` / `..` components are left intact so the Zip Slip guard in
+`ResolveWithinDest` still rejects them.
+
 ## RAR Compression Routing (B2E)
 
 7z.dll cannot write RAR, so RAR **compression/deletion** is delegated to B2E: `B2e_Compress` /
