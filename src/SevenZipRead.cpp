@@ -14,6 +14,20 @@
 #include <oleauto.h>
 #include <set>
 
+// Name for the single entry of a stream format that stores no filename (.xz, .bz2, ...):
+// the archive's own name minus the stream extension. Shared by OpenArchive (listing) and
+// Extract so the extracted file is named exactly as it was listed.
+static std::wstring SynthesizeStreamItemName(const wchar_t* archivePath) {
+    std::wstring base(archivePath);
+    auto slash = base.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) base = base.substr(slash + 1);
+    auto dot = base.rfind(L'.');
+    if (dot != std::wstring::npos && dot > 0 &&
+        FormatRegistry::IsStreamExt(base.substr(dot + 1).c_str()))
+        return base.substr(0, dot);
+    return base + L"_extracted";
+}
+
 // ============================================================
 // Transparent unwrap helpers (split out of OpenArchive)
 // ============================================================
@@ -37,6 +51,8 @@ static const wchar_t* DetectInnerExt(const BYTE* magic, DWORD readBytes) {
 // ".tar", extract it to a temp file and re-enumerate so the caller sees the inner
 // tar contents directly. The temp .tar is kept (addressed by index on later Extract)
 // and the caller cleans it up via effectivePath on close.
+// A damaged stream is not unwrapped: later Extract/Test calls would only see the temp
+// .tar and report success. The outer single-entry listing stays, so they hit the error.
 bool SevenZip::UnwrapTarStream(const wchar_t* path, const wchar_t* password, IInArchive* archive,
                                std::vector<ArchiveItem>& items, std::wstring& resolvedPath,
                                std::wstring* effectivePath) {
@@ -73,6 +89,7 @@ bool SevenZip::UnwrapTarStream(const wchar_t* path, const wchar_t* password, IIn
         CTarExtractCallback* cb = new CTarExtractCallback(outStream);
         UInt32 zeroIdx = 0;
         HRESULT hrEx = archive->Extract(&zeroIdx, 1, 0, cb);
+        if (SUCCEEDED(hrEx)) hrEx = cb->Result();
         cb->Release();
         outStream->Release();
         if (SUCCEEDED(hrEx)) {
@@ -118,13 +135,17 @@ bool SevenZip::UnwrapSplitVolume(const wchar_t* path, const wchar_t* password, b
         CTarExtractCallback* cb = new CTarExtractCallback(outStream);
         UInt32 zeroIdx = 0;
         HRESULT hrEx = archive->Extract(&zeroIdx, 1, 0, cb);
+        if (SUCCEEDED(hrEx)) hrEx = cb->Result();
         cb->Release();
         outStream->Release();
         extractOk = SUCCEEDED(hrEx);
     } else {
         outStream->Release();
     }
-    if (!extractOk) return false;
+    if (!extractOk) {
+        DeleteFileW(tmpInner);
+        return false;
+    }
 
     // OpenArchive dispatches via extension→CLSID map, so the correct extension is
     // essential. Undetectable files are treated as unsupported (abort unwrap).
@@ -330,17 +351,8 @@ HRESULT SevenZip::OpenArchive(const wchar_t* path, std::vector<ArchiveItem>& ite
 
     // Synthesize a name for single-file stream formats that do not store a filename (like .bz2, .xz, .liz)
     if (items.size() == 1 && items[0].path.empty() && items[0].name.empty()) {
-        std::wstring base(path);
-        auto slash = base.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) base = base.substr(slash + 1);
-        auto dot = base.rfind(L'.');
-        if (dot != std::wstring::npos && IsStreamExt(base.substr(dot + 1).c_str())) {
-            base = base.substr(0, dot);
-        } else {
-            base += L"_extracted";
-        }
-        items[0].path = base;
-        items[0].name = base;
+        items[0].path = SynthesizeStreamItemName(path);
+        items[0].name = items[0].path;
     }
 
     // Transparent unwrap of tar-in-stream wrappers (.tar.gz / .tar.bz2 / ...).
@@ -476,6 +488,9 @@ HRESULT SevenZip::Extract(const wchar_t* archivePath,
     SHCreateDirectoryExW(nullptr, destDir, nullptr);
 
     CExtractCallback* cb = new CExtractCallback(archive, destDir, password, sink);
+    UInt32 itemCount = 0;
+    if (SUCCEEDED(archive->GetNumberOfItems(&itemCount)) && itemCount == 1)
+        cb->SetUnnamedItemName(SynthesizeStreamItemName(archivePath));
 
     if (indices.empty()) {
         // Extract all
@@ -483,8 +498,7 @@ HRESULT SevenZip::Extract(const wchar_t* archivePath,
     } else {
         hr = archive->Extract(indices.data(), (UInt32)indices.size(), 0, cb);
     }
-    // Entries skipped because their file could not be created must still surface as
-    // an error; otherwise a partial extraction looks like success.
+    // Entries that could not be created or were damaged must still surface as an error; otherwise a partial extraction looks like success.
     if (SUCCEEDED(hr) && cb->Failures() > 0) hr = cb->FirstError();
 
     cb->Release();

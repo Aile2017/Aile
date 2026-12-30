@@ -81,6 +81,26 @@ and control chars → `_`, trailing dots/spaces → `_`, reserved device names (
 `COM1`…) get a `_` prefix. `.` / `..` components are left intact so the Zip Slip guard in
 `ResolveWithinDest` still rejects them.
 
+## Damaged Data Is Reported Only via SetOperationResult (2026-12)
+
+`IInArchive::Extract` returns `S_OK` even when entries fail CRC, contain bad data or are truncated.
+The only signal is the `opRes` argument of `SetOperationResult`. Ignoring it made extraction of
+corrupt archives look successful. Every extract callback must convert it (`OperationResultToHr`)
+and the caller must check it after `Extract` returns. `kDataAfterEnd` is deliberately not an error.
+
+Damaged `.tar.xz`-style files are not auto-unwrapped; they are listed as a single `.tar` entry.
+Unwrapping would leave later Extract/Test calls looking only at the temp `.tar`, hiding the damage.
+
+## Stream Formats Without a Stored Name (.xz, .bz2, ...) (2026-12)
+
+Formats such as xz and bz2 store no filename, so `kpidPath` is empty for their single entry.
+`OpenArchive` synthesized a name for the listing, but `CExtractCallback` re-reads `kpidPath` from
+the DLL and got an empty path, so the output path resolved to the destination directory itself and
+file creation failed. `.tar.xz` and most `.gz` files hid the bug (tar unwrap / stored name).
+
+Both paths now use `SynthesizeStreamItemName()` (`SevenZipRead.cpp`), so the extracted file gets the
+listed name. Any fix-up applied to listed entry names must also be applied on extraction.
+
 ## RAR Compression Routing (B2E)
 
 7z.dll cannot write RAR, so RAR **compression/deletion** is delegated to B2E: `B2e_Compress` /

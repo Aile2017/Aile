@@ -170,6 +170,24 @@ private:
     LONG         m_refCount = 1;
 };
 
+// Map a per-entry extraction result to an HRESULT. 7z.dll reports damaged data only
+// through SetOperationResult; IInArchive::Extract itself still returns S_OK.
+inline HRESULT OperationResultToHr(Int32 opRes) {
+    namespace R = NArchive::NExtract::NOperationResult;
+    switch (opRes) {
+    case R::kOK:
+    case R::kDataAfterEnd:      // trailing bytes only: the entry itself decoded completely
+        return S_OK;
+    case R::kUnsupportedMethod: return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    case R::kDataError:
+    case R::kCRCError:          return HRESULT_FROM_WIN32(ERROR_CRC);
+    case R::kUnexpectedEnd:     return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+    case R::kWrongPassword:     return E_ACCESSDENIED;
+    case R::kMemError:          return E_OUTOFMEMORY;
+    default:                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
+    }
+}
+
 // ============================================================
 // CTarExtractCallback — single-item extraction into a CTempOutStream.
 // Used when opening stream-wrapped tar archives (.tar.gz, .tar.bz2, .tar.xz).
@@ -196,10 +214,16 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE SetOperationResult(Int32) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 opRes) override {
+        m_result = OperationResultToHr(opRes);
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE SetTotal(UInt64) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64*) override { return S_OK; }
+    // Integrity of the extracted item; check it in addition to Extract()'s return value.
+    HRESULT Result() const { return m_result; }
 private:
+    HRESULT         m_result = S_OK;
     CTempOutStream* m_stream;
     LONG            m_refCount = 1;
 };
@@ -225,6 +249,10 @@ public:
     ~CExtractCallback() {
         m_archive->Release();
     }
+
+    // File name to use for an entry without a stored path (.xz, .bz2, ...). Without it
+    // the output path would resolve to the destination directory itself.
+    void SetUnnamedItemName(const std::wstring& name) { m_unnamedItemName = name; }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -272,6 +300,8 @@ public:
         m_archive->GetProperty(index, kpidPath, &prop);
         std::wstring itemPath = (prop.vt == VT_BSTR && prop.bstrVal) ? prop.bstrVal : L"";
         PropVariantClear(&prop);
+
+        if (itemPath.empty()) itemPath = m_unnamedItemName;
 
         // Normalize separators
         for (auto& c : itemPath) if (c == L'/') c = L'\\';
@@ -335,6 +365,14 @@ public:
             PropVariantClear(&prop);
             m_currentOut->Release();
             m_currentOut = nullptr;
+
+            // Damaged entry: keep going (and keep the partial file, as 7-Zip does), but
+            // record it so Extract() reports an error instead of a silent success.
+            HRESULT hrItem = OperationResultToHr(opRes);
+            if (FAILED(hrItem)) {
+                ++m_failures;
+                if (m_firstError == S_OK) m_firstError = hrItem;
+            }
         }
         if (opRes == NArchive::NExtract::NOperationResult::kWrongPassword)
             return E_ACCESSDENIED;
@@ -347,7 +385,8 @@ public:
         return *pw ? S_OK : E_OUTOFMEMORY;
     }
 
-    // Entries whose output file could not be created (skipped, extraction continued).
+    // Entries whose output file could not be created or whose data was damaged
+    // (extraction continued with the remaining entries).
     int     Failures()   const { return m_failures; }
     HRESULT FirstError() const { return m_firstError; }
 
@@ -376,6 +415,7 @@ private:
     std::wstring          m_canonDest;
     std::wstring          m_password;
     IExtractProgressSink* m_sink;
+    std::wstring          m_unnamedItemName;
     std::wstring          m_currentFile;
     int                   m_currentItemIndex = -1;
     bool                  m_currentIsDir     = false;
