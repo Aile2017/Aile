@@ -17,6 +17,10 @@
 // worker thread); this object never touches a window.
 class ArchiveSession {
 public:
+    // CLI modes return without destroying the window (no WM_DESTROY), so the temp file
+    // cleanup must not depend on an explicit Close(). Close() is idempotent.
+    ~ArchiveSession() { Close(); }
+
     // Commit a freshly-opened archive. Deletes the previous split-unwrap temp
     // file when it is no longer referenced by the new or previous display path.
     // Takes ownership of the backend. `isReadOnly` is decided by the caller
